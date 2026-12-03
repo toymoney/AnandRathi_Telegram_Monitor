@@ -1,0 +1,137 @@
+"""Read publicly served research data; no login or restricted endpoint access."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+URL = 'https://anandrathi.com/research'
+STATE = Path('data/state.json')
+IST = ZoneInfo('Asia/Kolkata')
+
+
+def parse(html):
+    # Next.js streams JSON-encoded strings inside self.__next_f.push calls.
+    chunks = []
+    for match in re.finditer(r'self\.__next_f\.push\((.*?)\)</script>', html, re.S):
+        try:
+            value = json.loads(match.group(1))
+            if len(value) > 1 and isinstance(value[1], str):
+                chunks.append(value[1])
+        except (ValueError, TypeError):
+            continue
+    stream = ''.join(chunks)
+    found = {}
+    decoder = json.JSONDecoder()
+    # Parse complete objects, including nested objects, without guessing numeric values.
+    for match in re.finditer(r'\{"id"\s*:', stream):
+        try:
+            row, _ = decoder.raw_decode(stream[match.start():])
+        except ValueError:
+            continue
+        if all(k in row for k in ('id', 'symbol', 'callType', 'recoPrice', 'targetPrice', 'date')):
+            found[str(row['id'])] = row
+    if not found:
+        raise RuntimeError('No research records parsed: website changed or request blocked. State retained.')
+    return sorted(found.values(), key=lambda r: (r['date'], str(r['id'])))
+
+
+def fetch():
+    request = Request(URL, headers={'User-Agent': 'ResearchNotificationMonitor/1.0', 'Cache-Control': 'no-cache'})
+    with urlopen(request, timeout=45) as response:
+        return parse(response.read().decode('utf-8'))
+
+
+def fingerprint(row):
+    fields = {k: row.get(k) for k in ('symbol', 'callType', 'category', 'recoPrice', 'targetPrice', 'stopLoss', 'date')}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def message(row, updated=False):
+    now = datetime.now(IST).strftime('%d %b %Y %H:%M:%S IST')
+    return (f"ANAND RATHI — {'UPDATED' if updated else 'NEW'} RESEARCH\n"
+            f"{row['callType']} — {row['symbol']}\nCategory: {row.get('category', 'NA')}\n"
+            f"Reco price: ₹{row['recoPrice']}\nTarget: ₹{row['targetPrice']}\n"
+            f"Stop loss: {row.get('stopLoss') if row.get('stopLoss') is not None else 'NA'}\n"
+            f"Potential return: {row.get('potentialReturn', 'NA')}%\n"
+            f"Website date/time: {row['date']} (as published)\nDetected: {now}\n{URL}\n"
+            'Source recommendation; not a live execution price.')
+
+
+def send(text):
+    token = os.environ.get('TELEGRAM_BOT_TOKEN', '')
+    chat = os.environ.get('TELEGRAM_CHAT_ID', '')
+    if not token or not chat:
+        raise RuntimeError('Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID repository secrets.')
+    payload = json.dumps({'chat_id': chat, 'text': text, 'disable_web_page_preview': True}).encode()
+    request = Request(f'https://api.telegram.org/bot{token}/sendMessage', data=payload,
+                      headers={'Content-Type': 'application/json'})
+    try:
+        with urlopen(request, timeout=30) as response:
+            result = json.load(response)
+    except HTTPError as error:
+        # Never log request URLs: they contain the bot token.
+        raise RuntimeError(f'Telegram HTTP status {error.code}; record remains pending.') from None
+    except Exception:
+        raise RuntimeError('Telegram request failed; record remains pending.') from None
+    if not result.get('ok'):
+        raise RuntimeError('Telegram did not confirm delivery.')
+
+
+def save(state):
+    STATE.parent.mkdir(exist_ok=True)
+    temporary = STATE.with_suffix('.tmp')
+    temporary.write_text(json.dumps(state, indent=2), encoding='utf-8')
+    temporary.replace(STATE)
+
+
+def cycle(dry_run=False):
+    rows = fetch()
+    if dry_run:
+        print(json.dumps({'records': len(rows), 'sample': rows[-3:]}, indent=2))
+        return
+    state = json.loads(STATE.read_text()) if STATE.exists() else {'seen': {}, 'initialized': False}
+    today = datetime.now(IST).strftime('%Y-%m-%d')
+    for row in rows:
+        key, version = str(row['id']), fingerprint(row)
+        previous = state['seen'].get(key)
+        if previous == version:
+            continue
+        # First setup avoids sending historical category backlogs, but sends today's picks.
+        if state['initialized'] or row['date'].startswith(today):
+            send(message(row, updated=previous is not None))
+            time.sleep(1)
+        state['seen'][key] = version
+        save(state)  # Persist each successful send; never mark failed deliveries as sent.
+    state['initialized'] = True
+    state['last_success_ist'] = datetime.now(IST).isoformat()
+    state['records_in_response'] = len(rows)
+    save(state)
+    print(f"Successful check: {len(rows)} unique research records across server-rendered categories.")
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--minutes', type=int, default=0)
+    args = p.parse_args()
+    deadline = time.monotonic() + args.minutes * 60
+    failures = 0
+    while True:
+        try:
+            cycle(args.dry_run)
+            failures = 0
+        except Exception as exc:
+            failures += 1
+            print(f'Check failed ({failures}): {type(exc).__name__}: {exc}', flush=True)
+            if args.minutes == 0 or failures >= 5:
+                raise SystemExit(1)
+        if args.dry_run or time.monotonic() + 60 >= deadline:
+            break
+        time.sleep(60)
