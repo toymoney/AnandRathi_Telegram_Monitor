@@ -1,0 +1,46 @@
+name: Anand Rathi Telegram Monitor
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      live_minutes:
+        description: '0 = single check; 330 = check every 60 seconds for 5.5 hours'
+        default: '0'
+        type: choice
+        options: ['0', '330']
+permissions:
+  contents: write
+concurrency:
+  group: anandrathi-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check research and notify Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LIVE_MINUTES: ${{ inputs.live_minutes || '0' }}
+        run: python -u monitor.py --minutes "$LIVE_MINUTES"
+      - name: Save delivery state even after a partial failure
+        if: always()
+        run: |
+          if [ -f data/state.json ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add data/state.json
+            if ! git diff --cached --quiet; then
+              git commit -m 'Save research monitor state [skip ci]'
+              git pull --rebase origin "${{ github.event.repository.default_branch }}"
+              git push origin "HEAD:${{ github.event.repository.default_branch }}"
+            fi
+          fi
