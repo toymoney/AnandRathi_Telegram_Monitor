@@ -1,5 +1,6 @@
 """Read publicly served research data; no login or restricted endpoint access."""
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -13,7 +14,13 @@ from urllib.error import HTTPError
 
 URL = 'https://anandrathi.com/research'
 STATE = Path('data/state.json')
+PICKS_CSV = Path('data/picks.csv')
+PICKS_RAW = Path('data/picks_raw.jsonl')
 IST = ZoneInfo('Asia/Kolkata')
+# Silent recording by default. Set repository variable SEND_ALERTS=true to resume Telegram alerts.
+SEND_ALERTS = os.environ.get('SEND_ALERTS', 'false').strip().lower() == 'true'
+CSV_FIELDS = ['recorded_ist', 'event', 'id', 'symbol', 'callType', 'category', 'recoPrice',
+              'targetPrice', 'stopLoss', 'potentialReturn', 'date']
 
 
 def parse(html):
@@ -84,6 +91,28 @@ def send(text):
         raise RuntimeError('Telegram did not confirm delivery.')
 
 
+def logged_ids():
+    if not PICKS_CSV.exists():
+        return set()
+    with PICKS_CSV.open(newline='', encoding='utf-8') as handle:
+        return {row['id'] for row in csv.DictReader(handle)}
+
+
+def record(row, event):
+    """Append one pick to the CSV log and the full raw record to JSONL."""
+    PICKS_CSV.parent.mkdir(exist_ok=True)
+    now = datetime.now(IST).isoformat(timespec='seconds')
+    new_file = not PICKS_CSV.exists()
+    with PICKS_CSV.open('a', newline='', encoding='utf-8') as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        if new_file:
+            writer.writeheader()
+        values = {k: row.get(k) for k in CSV_FIELDS if k not in ('recorded_ist', 'event')}
+        writer.writerow({'recorded_ist': now, 'event': event, **values})
+    with PICKS_RAW.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps({'recorded_ist': now, 'event': event, 'row': row}, ensure_ascii=False) + '\n')
+
+
 def save(state):
     STATE.parent.mkdir(exist_ok=True)
     temporary = STATE.with_suffix('.tmp')
@@ -98,13 +127,20 @@ def cycle(dry_run=False):
         return
     state = json.loads(STATE.read_text()) if STATE.exists() else {'seen': {}, 'initialized': False}
     today = datetime.now(IST).strftime('%Y-%m-%d')
+    already_logged = logged_ids()
     for row in rows:
         key, version = str(row['id']), fingerprint(row)
         previous = state['seen'].get(key)
         if previous == version:
+            # Picks seen before logging existed get their details recorded once.
+            if key not in already_logged:
+                record(row, 'BACKFILL')
+                already_logged.add(key)
             continue
+        record(row, 'UPDATED' if previous is not None else 'NEW')
+        already_logged.add(key)
         # First setup avoids sending historical category backlogs, but sends today's picks.
-        if state['initialized'] or row['date'].startswith(today):
+        if SEND_ALERTS and (state['initialized'] or row['date'].startswith(today)):
             send(message(row, updated=previous is not None))
             time.sleep(1)
         state['seen'][key] = version
@@ -112,6 +148,8 @@ def cycle(dry_run=False):
     state['initialized'] = True
     state['last_success_ist'] = datetime.now(IST).isoformat()
     state['records_in_response'] = len(rows)
+    state['alerts_enabled'] = SEND_ALERTS
+    state.pop('last_error', None)
     save(state)
     print(f"Successful check: {len(rows)} unique research records across server-rendered categories.")
 
@@ -130,6 +168,12 @@ if __name__ == '__main__':
         except Exception as exc:
             failures += 1
             print(f'Check failed ({failures}): {type(exc).__name__}: {exc}', flush=True)
+            if not args.dry_run and STATE.exists():
+                # Leave a trace in the repo so a stopped monitor is visible from its history.
+                state = json.loads(STATE.read_text())
+                state['last_error'] = {'at_ist': datetime.now(IST).isoformat(timespec='seconds'),
+                                       'error': f'{type(exc).__name__}: {exc}'[:300]}
+                save(state)
             if args.minutes == 0 or failures >= 5:
                 raise SystemExit(1)
         if args.dry_run or time.monotonic() + 60 >= deadline:

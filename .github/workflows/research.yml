@@ -25,19 +25,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check research and notify Telegram
+      - name: Check research and record picks (Telegram only if SEND_ALERTS=true)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LIVE_MINUTES: ${{ inputs.live_minutes || '0' }}
+          SEND_ALERTS: ${{ vars.SEND_ALERTS || 'false' }}
         run: python -u monitor.py --minutes "$LIVE_MINUTES"
       - name: Save delivery state even after a partial failure
         if: always()
         run: |
-          if [ -f data/state.json ]; then
+          if [ -f data/state.json ] || [ -f data/picks.csv ]; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add data/state.json
+            git add data
             if ! git diff --cached --quiet; then
               git commit -m 'Save research monitor state [skip ci]'
               git pull --rebase origin "${{ github.event.repository.default_branch }}"
