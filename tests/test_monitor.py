@@ -6,6 +6,11 @@ from unittest.mock import patch
 import monitor
 
 class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        stub = patch.object(monitor, 'maybe_update_outcomes')  # no price downloads in tests
+        stub.start()
+        self.addCleanup(stub.stop)
+
     def row(self):
         return dict(id=1, symbol='TEST', callType='BUY', recoPrice=100, targetPrice=110,
                     stopLoss=95, date='2026-12-01 10:00:00')

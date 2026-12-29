@@ -2,6 +2,8 @@
 
 **Current mode: silent recording.** Every pick is appended to `data/picks.csv` (symbol, BUY/SELL, category, reco price, target, stop loss, potential return, publish date, time recorded) and the full record to `data/picks_raw.jsonl`. No Telegram messages are sent. To resume alerts, add the repository variable `SEND_ALERTS` = `true` (Settings → Secrets and variables → Actions → Variables). Picks already on the site when logging started are logged once as `BACKFILL`. A failed check writes `last_error` into `data/state.json`.
 
+**Outcome tracking.** About once an hour, `outcomes.py` checks every recorded stock/ETF call against Yahoo Finance prices after its publish time and rewrites `data/outcomes.csv` (TARGET_HIT, STOP_HIT, BOTH_SAME_BAR when both fall in one 15-minute bar, OPEN, NO_DATA) and `data/outcomes_summary.csv` (hit counts per category). Option calls are not tracked: the website gives no strike or expiry. Each check is limited to 2 minutes, and live runs save to the repo after every check.
+
 1. Create a dedicated GitHub repository. Upload `monitor.py` to its root and create `.github/workflows/research.yml` using the included file. GitHub's upload screen may omit hidden folders: create the workflow by its full path if necessary.
 2. Settings → Secrets and variables → Actions → New repository secret: add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. Start a chat with your bot first. Never put the token in source code.
 3. Settings → Actions → General: allow Actions and read/write workflow permissions. The default branch must permit the bot to commit `data/state.json`.

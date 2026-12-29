@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -120,6 +122,50 @@ def save(state):
     temporary.replace(STATE)
 
 
+CHECK_LIMIT_SECONDS = 120
+OUTCOME_EVERY_MINUTES = 60
+
+
+class CheckTimeout(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise CheckTimeout(f'check took longer than {CHECK_LIMIT_SECONDS}s')
+
+
+def persist_to_repo():
+    """Commit and push data/ after a check, so a long or stuck run never loses records."""
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return
+    run = lambda *a: subprocess.run(list(a), capture_output=True, text=True, timeout=60)
+    run('git', 'add', 'data')
+    if run('git', 'diff', '--cached', '--quiet').returncode == 0:
+        return
+    run('git', 'commit', '-m', 'Save research monitor state [skip ci]')
+    branch = os.environ.get('GITHUB_REF_NAME', 'main')
+    for _ in range(3):
+        run('git', 'pull', '--rebase', '-X', 'theirs', 'origin', branch)
+        if run('git', 'push', 'origin', f'HEAD:{branch}').returncode == 0:
+            return
+        time.sleep(5)
+    print('Warning: could not push state this check; will retry after the next one.', flush=True)
+
+
+def maybe_update_outcomes(state):
+    last = state.get('outcomes_checked_ist')
+    if last and datetime.now(IST) - datetime.fromisoformat(last) < timedelta(minutes=OUTCOME_EVERY_MINUTES):
+        return
+    try:
+        import outcomes
+        outcomes.run()
+        state['outcomes_checked_ist'] = datetime.now(IST).isoformat(timespec='seconds')
+        state.pop('outcomes_error', None)
+    except Exception as exc:  # outcome tracking must never stop pick recording
+        state['outcomes_error'] = f'{type(exc).__name__}: {exc}'[:300]
+    save(state)
+
+
 def cycle(dry_run=False):
     rows = fetch()
     if dry_run:
@@ -151,6 +197,8 @@ def cycle(dry_run=False):
     state['alerts_enabled'] = SEND_ALERTS
     state.pop('last_error', None)
     save(state)
+    signal.alarm(0)  # the pick check is done; outcome download has its own timeouts
+    maybe_update_outcomes(state)
     print(f"Successful check: {len(rows)} unique research records across server-rendered categories.")
 
 
@@ -162,6 +210,8 @@ if __name__ == '__main__':
     deadline = time.monotonic() + args.minutes * 60
     failures = 0
     while True:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(CHECK_LIMIT_SECONDS)
         try:
             cycle(args.dry_run)
             failures = 0
@@ -174,8 +224,12 @@ if __name__ == '__main__':
                 state['last_error'] = {'at_ist': datetime.now(IST).isoformat(timespec='seconds'),
                                        'error': f'{type(exc).__name__}: {exc}'[:300]}
                 save(state)
-            if args.minutes == 0 or failures >= 5:
-                raise SystemExit(1)
+        finally:
+            signal.alarm(0)
+        if not args.dry_run and args.minutes > 0:
+            persist_to_repo()
+        if failures and (args.minutes == 0 or failures >= 5):
+            raise SystemExit(1)
         if args.dry_run or time.monotonic() + 60 >= deadline:
             break
         time.sleep(60)
