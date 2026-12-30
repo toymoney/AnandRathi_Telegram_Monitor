@@ -142,7 +142,11 @@ def persist_to_repo():
     run('git', 'add', 'data')
     if run('git', 'diff', '--cached', '--quiet').returncode == 0:
         return
-    run('git', 'commit', '-m', 'Save research monitor state [skip ci]')
+    identity = ['-c', 'user.name=github-actions[bot]',
+                '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com']
+    if run('git', *identity, 'commit', '-m', 'Save research monitor state [skip ci]').returncode != 0:
+        print('Warning: could not commit state this check.', flush=True)
+        return
     branch = os.environ.get('GITHUB_REF_NAME', 'main')
     for _ in range(3):
         run('git', 'pull', '--rebase', '-X', 'theirs', 'origin', branch)
