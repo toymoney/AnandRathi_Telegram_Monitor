@@ -149,7 +149,7 @@ def persist_to_repo():
         return
     branch = os.environ.get('GITHUB_REF_NAME', 'main')
     for _ in range(3):
-        run('git', 'pull', '--rebase', '-X', 'theirs', 'origin', branch)
+        run('git', *identity, 'pull', '--rebase', '-X', 'theirs', 'origin', branch)
         if run('git', 'push', 'origin', f'HEAD:{branch}').returncode == 0:
             return
         time.sleep(5)
