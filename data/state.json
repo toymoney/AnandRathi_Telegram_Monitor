@@ -170,7 +170,7 @@
   "alerts_enabled": false,
   "outcomes_checked_ist": "2027-01-01T15:08:38+05:30",
   "last_error": {
-    "at_ist": "2027-01-01T23:16:39+05:30",
+    "at_ist": "2027-01-02T14:29:28+05:30",
     "error": "HTTPError: HTTP Error 403: Forbidden"
   }
 }
